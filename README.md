@@ -21,7 +21,7 @@ python3 motion_check.py before.mp4 after.mp4
 python3 motion_check.py ./films --out results.json
 ```
 
-A folder picks up MP4s directly inside it. The script prints a summary and replaces `analysis.json` unless you choose a different output path. A failed input gives a nonzero exit code. If some files succeed, you still get their results. If all fail, any old report stays in place. Duplicate filenames use absolute paths in the report, so check before sharing it.
+A folder picks up MP4s directly inside it and skips hidden files. The script prints a summary and replaces `analysis.json` unless you choose a different output path. A failed input gives a nonzero exit code. If some files succeed, you still get their results. If only the audio can't be decoded, you still get the motion results, with a note in `audio.error`. If all fail, any old report stays in place. Duplicate filenames use absolute paths in the report, so check before sharing it.
 
 ## Where would you cut?
 
@@ -42,7 +42,7 @@ Both register as near-static. We'd keep the second hold. The 28.1% includes even
 
 ## How to read the measurements
 
-FFmpeg samples the first regular video stream at 30 fps in 128×72 grayscale. For each adjacent pair we average the absolute change in brightness across all 9,216 pixels, on a 0–255 scale. We smooth over three intervals. An isolated raw jump above 20 counts as one changed interval and is left out of the surrounding averages and animation bursts. It might be a cut or a flash. Consecutive large changes stay in the curve.
+FFmpeg samples the first regular video stream at 30 fps in 128×72 grayscale. For each adjacent pair we average the absolute change in brightness across all 9,216 pixels, on a 0–255 scale. We smooth over three intervals. A raw jump above 20 counts as one changed interval when each neighbor is either 20 or less, or no more than a third of its size. It is left out of the surrounding averages and animation bursts. It might be a cut or a flash. Fades and other runs of similar large changes stay in the curve.
 
 | Mean change | Label | JSON field under `motion` |
 |---|---|---|
@@ -62,15 +62,15 @@ If you only need freeze start and end times, try FFmpeg's [freezedetect](https:/
 
 ## What we measured
 
-One export each from seven Maybe Labs Agent B runs. Percentages are rounded independently.
+One export each from seven Maybe Labs films. Percentages are rounded independently.
 
 | Film | Motion | Drift | Near-static |
 |---|---:|---:|---:|
-| Developer tool | 34.6% | 31.0% | 34.4% |
+| Developer tool | 34.4% | 31.1% | 34.4% |
 | Sleep app | 35.7% | 58.6% | 5.7% |
 | Invoice approval | 52.2% | 19.7% | 28.1% |
 | Coffee dripper | 18.7% | 81.3% | 0.0% |
-| Email for agents | 26.3% | 35.8% | 37.9% |
+| Email for agents | 26.2% | 35.8% | 38.0% |
 | Invoice approval, brand rules | 48.3% | 22.1% | 29.6% |
 | Invoice approval, detailed prompt | 53.5% | 38.2% | 8.3% |
 
@@ -85,7 +85,7 @@ We halved and doubled each cutoff on the same seven exports, keeping the other f
 | Median share across seven films | Half cutoff | Default | Double cutoff |
 |---|---:|---:|---:|
 | Near-static (0.015 / 0.03 / 0.06) | 25.9% | 28.1% | 32.5% |
-| Motion (0.125 / 0.25 / 0.50) | 53.8% | 35.7% | 25.0% |
+| Motion (0.125 / 0.25 / 0.50) | 53.8% | 35.7% | 24.8% |
 
 The coffee film went from 18.7% motion to 53.8% at the lower motion cutoff. We kept the original settings so we can compare edits consistently. We have no independent human labels to establish an optimal cutoff. To repeat the check, change `STATIC_THR` or `MOVE_THR` near the top of the file and rerun with a fresh output name.
 
@@ -93,7 +93,7 @@ Only motion graphics were benchmarked. Color changes at equal brightness can dis
 
 ## Testing
 
-[Clean installs passed](https://github.com/Maybe-Labs-AI/motion-check/actions/runs/51079535314) with Python 3.12 on macOS, Ubuntu Linux and Windows. We ran the seven exports on macOS with Python 3.9.6 and FFmpeg 9.0.1.
+[Clean-install checks](https://github.com/Maybe-Labs-AI/motion-check/actions/workflows/test.yml) run with Python 3.12 on macOS, Ubuntu Linux and Windows. We ran the seven exports on macOS with Python 3.9.6 and FFmpeg 9.0.1.
 
 Run `python -m unittest discover -s tests -v` from the repository root. Tests use synthetic inputs and need no project files.
 

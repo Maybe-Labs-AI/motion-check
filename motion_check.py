@@ -21,6 +21,7 @@ MERGE_GAP = 4            # frames: bursts closer than this merge
 POP_FRAMES = 3           # bursts at most this long are "pops"
 EVENT_PEAK = 1.0         # a burst counts as a visual event if its peak is at least this
 SYNC_WIN = 0.10          # seconds
+CUT_RATIO = 3            # a cut is at least this many times larger than a busy neighbour
 BLOCKS = "▁▂▃▄▅▆▇█"
 
 
@@ -132,11 +133,12 @@ def spark_motion(es):
 
 
 def motion_curve(raw, thr=20.0):
-    # Keep sustained high energy. Isolated spikes count as one changed
-    # interval, without spreading the jump to adjacent holds.
+    # A cut towers over both neighbours, even if the next scene is already moving.
+    # It counts as one changed interval, without spreading the jump to adjacent
+    # holds. Sustained high energy and fades stay in the curve.
     cuts = {i for i, v in enumerate(raw) if v > thr
-            and (i == 0 or raw[i-1] <= thr)
-            and (i + 1 == len(raw) or raw[i+1] <= thr)}
+            and (i == 0 or raw[i-1] <= max(thr, v / CUT_RATIO))
+            and (i + 1 == len(raw) or raw[i+1] <= max(thr, v / CUT_RATIO))}
     es = smooth(raw)
     for i in cuts:
         es[i] = raw[i]
@@ -329,7 +331,8 @@ def main():
     files = []
     for path in map(Path, args.paths):
         if path.is_dir():
-            files.extend(sorted(f for f in path.iterdir() if f.is_file() and f.suffix.lower() == ".mp4"))
+            files.extend(sorted(f for f in path.iterdir() if f.is_file() and not f.name.startswith(".")
+                                and f.suffix.lower() == ".mp4"))
         else:
             files.append(path)
     if not files:
@@ -347,12 +350,18 @@ def main():
             start, has_audio = probe(path)
             m = analyse_motion(path)
             dur = m["sampled_frames"] / FPS
-            a = (analyse_audio(path, m["events_s"], dur, m["cuts_s"], start)
-                 if has_audio else {"has_audio": False})
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             print(f"Skipping {f}: {exc}", file=sys.stderr)
             failed = True
             continue
+        a = {"has_audio": False}
+        if has_audio:
+            try:
+                a = analyse_audio(path, m["events_s"], dur, m["cuts_s"], start)
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"Audio not measured for {f}: {exc}", file=sys.stderr)
+                a["error"] = "audio could not be decoded"
+                failed = True
         results[name] = {"duration_s": round(dur, 2), "motion": m, "audio": a}
         print("== %s (%.1fs)" % (name, dur))
         print("  motion  %s" % m["sparkline"])

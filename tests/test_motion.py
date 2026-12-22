@@ -29,6 +29,15 @@ class Measurements(unittest.TestCase):
     def test_bursts_stop_at_cut(self):
         self.assertEqual(self.measure([1]*10 + [99] + [2]*10)["bursts"], 2)
 
+    def test_cut_into_moving_scene(self):
+        for before, after in ([0] * 10, [27, 17, 10, 6, 3]), ([3, 6, 10, 17, 27], [0] * 10):
+            m = self.measure(before + [197] + after)
+            self.assertEqual(m["cuts_s"], [round((len(before) + 1) / 30, 3)])
+            self.assertLess(max(b["peak"] for b in m["burst_list"]), 30)
+
+    def test_fade_is_not_a_cut(self):
+        self.assertEqual(self.measure([0, 7, 17, 27, 37, 50, 64, 15, 7, 0])["cuts_s"], [])
+
     def test_thresholds(self):
         for pixels, key in [(1, "static_pct"), (2, "slow_drift_pct"),
                             (9, "slow_drift_pct"), (10, "moving_pct")]:
@@ -75,6 +84,23 @@ class CleanInstall(unittest.TestCase):
         (other / self.clip.name).write_bytes(self.clip.read_bytes())
         (other / "bad.mp4").write_bytes(b"broken")
         self.assertEqual(len(self.cli(".", "other", status=1)), 2)
+
+    def test_folder_skips_hidden_files(self):
+        (self.root / "._sample test.MP4").write_bytes(b"not a video")
+        self.assertEqual(list(self.cli(".")), [self.clip.name])
+
+    def test_damaged_audio_keeps_motion(self):
+        clip, out = self.root / "sound.mp4", self.root / "sound.json"
+        self.encode(clip, "-f", "lavfi", "-i", "sine=duration=1")
+        error = subprocess.CalledProcessError(1, "ffmpeg")
+        with patch.object(mc, "load_audio", side_effect=error), \
+                patch.object(sys, "argv", ["motion_check.py", str(clip), "--out", str(out)]), \
+                self.assertRaises(SystemExit) as stop:
+            mc.main()
+        self.assertEqual(stop.exception.code, 1)
+        result = json.loads(out.read_text())["sound.mp4"]
+        self.assertEqual(result["motion"]["static_pct"], 100)
+        self.assertEqual(result["audio"], {"has_audio": False, "error": "audio could not be decoded"})
 
     def test_audio_offset(self):
         self.encode(self.root / "offset.mp4", "-itsoffset", "0.5", "-f", "lavfi",
