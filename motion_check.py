@@ -365,7 +365,8 @@ def main():
         results[name] = {"duration_s": round(dur, 2), "motion": m, "audio": a}
         print("== %s (%.1fs)" % (name, dur))
         print("  motion  %s" % m["sparkline"])
-        print("  sound   %s" % a.get("sparkline", "(none)"))
+        sound = "(decode failed)" if "error" in a else a.get("sparkline", "(none)")
+        print("  sound   %s" % sound)
         print("  intervals: %s%% motion, %s%% drift, %s%% near-static | near-static runs>=0.5s: %d (total %ss, longest %ss)" % (
             m["moving_pct"], m["slow_drift_pct"], m["static_pct"], m["truly_static_runs"],
             m["truly_static_total_s"], m["truly_static_longest_s"]))

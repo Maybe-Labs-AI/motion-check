@@ -62,10 +62,12 @@ class CleanInstall(unittest.TestCase):
                         "color=black:s=128x72:r=30:d=1", *audio, "-c:v", "mpeg4",
                         str(dest)], check=True)
 
-    def cli(self, *args, status=0):
+    def cli(self, *args, status=0, expected_sound=None):
         proc = subprocess.run([sys.executable, "-I", str(Path(mc.__file__).resolve()), *args],
                               cwd=self.root, capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, status, proc.stderr)
+        if expected_sound is not None:
+            self.assertIn(b"  sound   " + expected_sound, proc.stdout.splitlines())
         if not status:
             self.assertNotIn(b"None%", proc.stdout)
         out = self.root / "analysis.json"
@@ -73,7 +75,7 @@ class CleanInstall(unittest.TestCase):
             return json.loads(out.read_text())
 
     def test_folder(self):
-        result = self.cli(".")[self.clip.name]
+        result = self.cli(".", expected_sound=b"(none)")[self.clip.name]
         self.assertEqual(result["motion"]["static_pct"], 100)
         self.assertEqual(result["motion"]["sampled_frames"], 30)
         self.assertFalse(result["audio"]["has_audio"])
@@ -95,9 +97,11 @@ class CleanInstall(unittest.TestCase):
         error = subprocess.CalledProcessError(1, "ffmpeg")
         with patch.object(mc, "load_audio", side_effect=error), \
                 patch.object(sys, "argv", ["motion_check.py", str(clip), "--out", str(out)]), \
+                patch("builtins.print") as output, \
                 self.assertRaises(SystemExit) as stop:
             mc.main()
         self.assertEqual(stop.exception.code, 1)
+        output.assert_any_call("  sound   (decode failed)")
         result = json.loads(out.read_text())["sound.mp4"]
         self.assertEqual(result["motion"]["static_pct"], 100)
         self.assertEqual(result["audio"], {"has_audio": False, "error": "audio could not be decoded"})
