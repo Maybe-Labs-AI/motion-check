@@ -1,26 +1,10 @@
 #!/usr/bin/env python3
-"""Measure how much of a video moves, drifts or sits still (pure Python 3.9+, needs ffmpeg).
-
-Usage: python3 motion_check.py <folder-or-files...> [--out analysis.json]
-
-MOTION: decodes the film at 30 fps, 128x72 greyscale, and measures how much the whole frame
-changes from one frame to the next (mean absolute pixel difference, 0-255). From that curve it
-reports how much of the film is moving, how long it sits still, and the shape of each burst of
-motion (decelerating "ease-out", accelerating "ease-in", symmetric "ease-in-out", flat "steady",
-or a one-or-two-frame "pop").
-Limit: this is whole-frame energy. Several things moving at once blend together, so shape
-labels describe the dominant motion, not any single element.
-
-SOUND: decodes mono audio and measures level over time, sound onsets (hits), start/end
-behaviour, an estimated tempo, and how often sound onsets line up with visual events within
-+/-100 ms. Sync is compared against chance (the same audio shifted in time) because dense
-music will line up with some events by accident.
-Limit: this says whether sound is present, loud, and in time with picture. It cannot say
-whether it sounds good.
-"""
+"""Measure frame change and audio onsets in local motion graphics. See README for limits."""
 import argparse
 import array
-import glob
+from bisect import bisect_left
+from collections import Counter
+from pathlib import Path
 import json
 import math
 import operator
@@ -32,43 +16,49 @@ import sys
 FPS = 30
 W, H = 128, 72
 MOVE_THR = 0.25          # smoothed energy above this counts as motion
-STATIC_THR = 0.03        # at or below this nothing visibly changes; between the two is slow drift
+STATIC_THR = 0.03        # near-static, even small visible changes may fall below it
 MERGE_GAP = 4            # frames: bursts closer than this merge
 POP_FRAMES = 3           # bursts at most this long are "pops"
 EVENT_PEAK = 1.0         # a burst counts as a visual event if its peak is at least this
 SYNC_WIN = 0.10          # seconds
+CUT_RATIO = 3            # a cut is at least this many times larger than a busy neighbour
 BLOCKS = "▁▂▃▄▅▆▇█"
 
 
-def run_bytes(cmd):
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+def probe(path):
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries",
+        "stream=codec_type,start_time:stream_disposition=attached_pic", "-of", "json", path])
+    streams = json.loads(out)["streams"]
+    for stream in streams:
+        if stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic"):
+            return float(stream.get("start_time", 0)), any(x.get("codec_type") == "audio" for x in streams)
+    raise ValueError("no video stream")
 
 
-def probe_duration(path):
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                         stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
-    try:
-        return float(out)
-    except ValueError:
-        return None
+FFMPEG = ["ffmpeg", "-nostdin", "-v", "error", "-xerror"]
 
 
-# ---------------------------------------------------------------- motion
 def frame_energy(path):
-    cmd = ["ffmpeg", "-v", "error", "-i", path, "-vf", "fps=%d,scale=%d:%d:flags=area,format=gray" % (FPS, W, H),
-           "-f", "rawvideo", "-pix_fmt", "gray", "-"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    cmd = FFMPEG + ["-i", path, "-map", "0:V:0", "-vf",
+                    f"fps={FPS},scale={W}:{H}:flags=area,format=gray",
+                    "-threads", "1", "-f", "rawvideo", "-"]
     size = W * H
-    prev = None
     energy = []
-    while True:
-        buf = p.stdout.read(size)
-        if len(buf) < size:
-            break
-        if prev is not None:
-            energy.append(sum(map(abs, map(operator.sub, buf, prev))) / float(size))
-        prev = buf
-    p.wait()
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        prev = proc.stdout.read(size)
+        while True:
+            buf = proc.stdout.read(size)
+            if not buf:
+                break
+            if len(buf) != size:
+                raise ValueError("incomplete frame")
+            energy.append(sum(map(abs, map(operator.sub, buf, prev))) / size)
+            prev = buf
+        if proc.wait():
+            raise ValueError("video decode failed")
+    if not energy:
+        raise ValueError("need at least two frames at 30 fps")
     return energy
 
 
@@ -77,7 +67,7 @@ def smooth(xs):
     return [(xs[max(0, i - 1)] + xs[i] + xs[min(n - 1, i + 1)]) / 3.0 for i in range(n)]
 
 
-def bursts(es):
+def bursts(es, cuts):
     runs, start = [], None
     for i, v in enumerate(es):
         if v > MOVE_THR and start is None:
@@ -89,7 +79,8 @@ def bursts(es):
         runs.append([start, len(es) - 1])
     merged = []
     for r in runs:
-        if merged and r[0] - merged[-1][1] <= MERGE_GAP:
+        if (merged and r[0] - merged[-1][1] <= MERGE_GAP
+                and not any(i in cuts for i in range(merged[-1][1] + 1, r[0]))):
             merged[-1][1] = r[1]
         else:
             merged.append(r)
@@ -115,12 +106,12 @@ def bursts(es):
     return out
 
 
-def still_runs(es, min_s=0.5):
+def still_runs(es, threshold=MOVE_THR, min_s=0.5):
     runs, start = [], None
     for i, v in enumerate(es):
-        if v <= MOVE_THR and start is None:
+        if v <= threshold and start is None:
             start = i
-        elif v > MOVE_THR and start is not None:
+        elif v > threshold and start is not None:
             if (i - start) / float(FPS) >= min_s:
                 runs.append((start / float(FPS), (i - start) / float(FPS)))
             start = None
@@ -141,26 +132,27 @@ def spark_motion(es):
     return "".join(out)
 
 
-def split_cuts(raw, thr=20.0):
-    """Hard cuts are one-frame spikes. Pull them out so they do not distort burst shapes."""
-    cuts, cleaned, last_ok = [], [], 0.0
-    for i, v in enumerate(raw):
-        if v > thr:
-            t = i / float(FPS)
-            if not cuts or t - cuts[-1] > 0.1:
-                cuts.append(round(t, 2))
-            cleaned.append(last_ok)
-        else:
-            cleaned.append(v)
-            last_ok = v
-    return cuts, cleaned
+def motion_curve(raw, thr=20.0):
+    # A cut towers over both neighbours, even if the next scene is already moving.
+    # It counts as one changed interval, without spreading the jump to adjacent
+    # holds. Sustained high energy and fades stay in the curve.
+    cuts = {i for i, v in enumerate(raw) if v > thr
+            and (i == 0 or raw[i-1] <= max(thr, v / CUT_RATIO))
+            and (i + 1 == len(raw) or raw[i+1] <= max(thr, v / CUT_RATIO))}
+    es = smooth(raw)
+    for i in cuts:
+        es[i] = raw[i]
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(raw) and j not in cuts:
+                window = [raw[k] for k in range(max(0, j-1), min(len(raw), j+2)) if k not in cuts]
+                es[j] = sum(window) / len(window)
+    return es, cuts
 
 
 def analyse_motion(path):
-    raw = frame_energy(path)
-    cuts, cleaned = split_cuts(raw)
-    es = smooth(cleaned)
-    bs = bursts(es)
+    es, indices = motion_curve(frame_energy(path))
+    cuts = [round((i + 1) / FPS, 3) for i in sorted(indices)]
+    bs = bursts([0 if i in indices else v for i, v in enumerate(es)], indices)
     stills = still_runs(es)
     shapes = {}
     for b in bs:
@@ -171,23 +163,15 @@ def analyse_motion(path):
     n = float(max(1, len(es)))
     static_pct = round(100 * sum(1 for v in es if v <= STATIC_THR) / n, 1)
     slow_pct = round(100 * sum(1 for v in es if STATIC_THR < v <= MOVE_THR) / n, 1)
-    # truly static stretches: no change at all for 0.5 s or more
-    srun, sbest, stotal, scount = 0, 0, 0, 0
-    for v in es + [9e9]:
-        if v <= STATIC_THR:
-            srun += 1
-        else:
-            if srun / float(FPS) >= 0.5:
-                scount += 1
-                stotal += srun
-                sbest = max(sbest, srun)
-            srun = 0
+    static = still_runs(es, STATIC_THR)
     return {
         "static_pct": static_pct,
         "slow_drift_pct": slow_pct,
-        "truly_static_runs": scount,
-        "truly_static_total_s": round(stotal / float(FPS), 2),
-        "truly_static_longest_s": round(sbest / float(FPS), 2),
+        "truly_static_runs": len(static),
+        "truly_static_total_s": round(sum(d for _, d in static), 2),
+        "truly_static_longest_s": round(max((d for _, d in static), default=0), 2),
+        "static_ranges_s": [[round(t, 3), round(t+d, 3)] for t, d in static],
+        "sampled_frames": len(es) + 1,
         "cuts_s": cuts,
         "frames": len(es),
         "moving_pct": round(100 * moving, 1),
@@ -205,17 +189,23 @@ def analyse_motion(path):
 
 
 # ---------------------------------------------------------------- audio
-def load_audio(path, rate=16000):
-    raw = run_bytes(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"])
+def load_audio(path, start, duration, rate=16000):
+    # Place audio on the video timeline, including delayed starts and short tracks.
+    raw = subprocess.check_output(FFMPEG + [
+        "-copyts", "-i", path, "-map", "0:a:0", "-af",
+        f"asetpts=PTS-({start})/TB,aresample={rate}:first_pts=0,apad",
+        "-t", str(duration), "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"])
     a = array.array("h")
     a.frombytes(raw[:len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
     return a, rate
 
 
 def envelope(samples, rate, hop_ms=10, win_ms=20):
     hop, win = int(rate * hop_ms / 1000), int(rate * win_ms / 1000)
     env = []
-    for i in range(0, max(0, len(samples) - win), hop):
+    for i in range(0, max(0, len(samples) - win + 1), hop):
         seg = samples[i:i + win]
         ms = sum(x * x for x in seg) / float(win)
         env.append(20 * math.log10(max(math.sqrt(ms), 1.0) / 32768.0))
@@ -260,32 +250,35 @@ def spark_audio(per_sec):
     return "".join(out)
 
 
-def sync(events, aud, shift_seconds, win=SYNC_WIN):
-    def hit(xs, ys, shift):
+def sync(events, aud, shift_seconds, duration, win=SYNC_WIN):
+    def hit(xs, ys):
         if not xs:
             return None
-        n = 0
+        count = 0
         for x in xs:
-            if any(abs((y + shift) - x) <= win for y in ys):
-                n += 1
-        return n / float(len(xs))
-    real_v = hit(events, aud, 0.0)
-    real_a = hit(aud, events, 0.0)
-    chance_v = [hit(events, aud, s) for s in shift_seconds]
-    chance_a = [hit(aud, events, s) for s in shift_seconds]
-    cv = sum(x for x in chance_v if x is not None) / max(1, len([x for x in chance_v if x is not None]))
-    ca = sum(x for x in chance_a if x is not None) / max(1, len([x for x in chance_a if x is not None]))
-    return real_v, cv, real_a, ca
+            i = bisect_left(ys, x - win - 1e-9)
+            count += i < len(ys) and ys[i] <= x + win + 1e-9
+        return count / len(xs)
+
+    def average(values):
+        return sum(values) / len(values) if values and values[0] is not None else None
+
+    cv, ca = [], []
+    for shift in shift_seconds:
+        shifted = sorted((t + shift) % duration for t in aud)
+        cv.append(hit(events, shifted))
+        ca.append(hit(shifted, events))
+    return hit(events, aud), average(cv), hit(aud, events), average(ca)
 
 
-def analyse_audio(path, events, duration, cuts=None):
-    samples, rate = load_audio(path)
+def analyse_audio(path, events, duration, cuts, start):
+    samples, rate = load_audio(path, start, duration)
     if not len(samples):
         return {"has_audio": False}
     env, step = envelope(samples, rate)
     on = onsets(env, step)
     per_sec = []
-    for s in range(int(duration)):
+    for s in range(math.ceil(duration)):
         seg = env[int(s / step):int((s + 1) / step)]
         if seg:
             ms = sum(10 ** (v / 10.0) for v in seg) / len(seg)
@@ -300,8 +293,8 @@ def analyse_audio(path, events, duration, cuts=None):
     clipped = sum(1 for x in samples if abs(x) >= 32760)
     bpm, bpm_strength = tempo(env, step)
     shifts = [0.37, 0.73, 1.11, 1.53, 1.97, -0.41, -0.83, -1.27, -1.69]
-    real_v, chance_v, real_a, chance_a = sync(events, on, shifts)
-    cut_real, cut_chance, _, _ = sync(cuts or [], on, shifts, win=0.06)
+    real_v, chance_v, real_a, chance_a = sync(events, on, shifts, duration)
+    cut_real, cut_chance, _, _ = sync(cuts or [], on, shifts, duration, win=0.06)
     return {
         "cuts_on_sound_pct": None if cut_real is None else round(100 * cut_real),
         "cuts_on_sound_chance_pct": None if cut_real is None else round(100 * cut_chance),
@@ -333,44 +326,70 @@ def main():
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             sys.exit("%s was not found. Install ffmpeg and make sure it is on your PATH." % tool)
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
     files = []
-    for p in args.paths:
-        files += sorted(glob.glob(os.path.join(p, "*.mp4"))) if os.path.isdir(p) else [p]
+    for path in map(Path, args.paths):
+        if path.is_dir():
+            files.extend(sorted(f for f in path.iterdir() if f.is_file() and not f.name.startswith(".")
+                                and f.suffix.lower() == ".mp4"))
+        else:
+            files.append(path)
     if not files:
         sys.exit("No MP4 files found.")
+    out = Path(args.out)
+    if any(out.resolve() == f.resolve() or (out.exists() and f.exists() and out.samefile(f)) for f in files):
+        sys.exit("Output must differ from every input.")
+    names = Counter(f.name for f in files)
     results = {}
-    for f in files:
-        name = os.path.basename(f)
-        dur = probe_duration(f)
-        if not dur:
-            print("Skipping %s: missing, or not a readable video." % f, file=sys.stderr)
+    failed = False
+    for f in dict.fromkeys(files):
+        name = f.name if names[f.name] == 1 else str(f.absolute())
+        try:
+            path = str(f.absolute())
+            start, has_audio = probe(path)
+            m = analyse_motion(path)
+            dur = m["sampled_frames"] / FPS
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"Skipping {f}: {exc}", file=sys.stderr)
+            failed = True
             continue
-        m = analyse_motion(f)
-        a = analyse_audio(f, m["events_s"], dur, m["cuts_s"])
+        a = {"has_audio": False}
+        if has_audio:
+            try:
+                a = analyse_audio(path, m["events_s"], dur, m["cuts_s"], start)
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"Audio not measured for {f}: {exc}", file=sys.stderr)
+                a["error"] = "audio could not be decoded"
+                failed = True
         results[name] = {"duration_s": round(dur, 2), "motion": m, "audio": a}
         print("== %s (%.1fs)" % (name, dur))
         print("  motion  %s" % m["sparkline"])
-        print("  sound   %s" % a.get("sparkline", "(none)"))
-        print("  frames: %s%% motion, %s%% slow drift, %s%% static | truly static runs>0.5s: %d (total %ss, longest %ss)" % (
+        sound = "(decode failed)" if "error" in a else a.get("sparkline", "(none)")
+        print("  sound   %s" % sound)
+        print("  intervals: %s%% motion, %s%% drift, %s%% near-static | near-static runs>=0.5s: %d (total %ss, longest %ss)" % (
             m["moving_pct"], m["slow_drift_pct"], m["static_pct"], m["truly_static_runs"],
             m["truly_static_total_s"], m["truly_static_longest_s"]))
-        print("  moving %s%% | still runs>0.5s: %d (longest %ss) | bursts %d, mean %ss | shapes %s | big spikes at %s" % (
+        print("  moving %s%% | low-change runs>=0.5s: %d (longest %ss) | bursts %d, mean %ss | shapes %s | big spikes at %s" % (
             m["moving_pct"], m["still_runs_over_0.5s"], m["still_longest_s"], m["bursts"], m["burst_mean_dur_s"],
             m["shapes"], m["big_spikes_s"][:12]))
         if a.get("has_audio"):
-            print("  sound: first %ss, peak %s dBFS, p10/p50/p95 %s, range %s dB, fade-out %s, onsets %d (%.1f/s), tempo ~%s bpm (strength %s)" % (
-                a["first_sound_s"], a["peak_dbfs"], a["level_p10_p50_p95_dbfs"], a["level_range_db"], a["ends_with_fade"],
-                a["onsets"], a["onsets_per_s"], a["tempo_bpm"], a["tempo_strength"]))
-            print("  cuts: %d | within 60ms of a sound onset: %s%% (chance %s%%)" % (
-                len(m["cuts_s"]), a["cuts_on_sound_pct"], a["cuts_on_sound_chance_pct"]))
-            print("  sync: sound lands on %s%% of %d visual events (chance %s%%); visual event within 100ms of %s%% of sounds (chance %s%%)" % (
-                a["sound_on_visual_event_pct"], len(m["events_s"]), a["sound_on_visual_event_chance_pct"],
-                a["visual_event_on_sound_pct"], a["visual_event_on_sound_chance_pct"]))
+            print(f"  sound: {a['onsets']} onsets, peak {a['peak_dbfs']} dBFS")
+            if a["tempo_bpm"]:
+                print(f"  tempo estimate: {a['tempo_bpm']} bpm (strength {a['tempo_strength']})")
+            if m["events_s"]:
+                print(f"  events within 100ms of an onset: {a['sound_on_visual_event_pct']}% "
+                      f"(shifted audio {a['sound_on_visual_event_chance_pct']}%)")
     if not results:
         sys.exit("No readable videos.")
-    with open(args.out, "w") as fh:
-        json.dump(results, fh, indent=1)
+    try:
+        with out.open("w", encoding="utf-8") as fh:
+            json.dump(results, fh, indent=1)
+    except OSError as exc:
+        sys.exit(str(exc))
     print("\nWrote %s" % args.out)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
